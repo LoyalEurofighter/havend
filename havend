@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Save original Wallhaven wallpapers to a local folder."""
+
+import argparse
+import base64
+import curses
+import fcntl
+import io
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+
+DEFAULT_FOLDER = Path.home() / "Pictures" / "Wallpapers"
+MIN_PREVIEW_WIDTH = 1280
+MIN_PREVIEW_HEIGHT = 720
+HTTP_MESSAGES = {
+    401: "This request is unavailable through Wallhaven's public API.",
+    404: "Wallhaven could not find this resource.",
+    429: "Wallhaven's rate limit was reached. Try again shortly.",
+}
+REQUEST_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def wallpaper_id(link):
+    url = urlsplit(link)
+    paths = {
+        "wallhaven.cc": r"/w/([a-z0-9]{6})/?",
+        "www.wallhaven.cc": r"/w/([a-z0-9]{6})/?",
+        "whvn.cc": r"/([a-z0-9]{6})/?",
+        "w.wallhaven.cc": r"/(?:full/)?[a-z0-9]{2}/wallhaven-([a-z0-9]{6})\.(?:jpg|png)",
+    }
+    match = re.fullmatch(paths.get(url.netloc.lower(), r"(?!)"), url.path)
+    if url.scheme not in {"http", "https"} or not match:
+        raise ValueError("Enter a Wallhaven wallpaper link, such as https://wallhaven.cc/w/94x38z.")
+    return match[1]
+
+
+def fetch(url, timeout=30):
+    return urlopen(Request(url, headers={"User-Agent": "havend/1.0"}), timeout=timeout)
+
+
+def download(identifier, folder):
+    with fetch(f"https://wallhaven.cc/api/v1/w/{identifier}") as response:
+        metadata = json.load(response)["data"]
+    if metadata.get("purity") != "sfw":
+        raise ValueError("This command downloads wallpapers marked SFW by Wallhaven.")
+
+    image_url = metadata["path"]
+    image = urlsplit(image_url)
+    if image.scheme != "https" or image.netloc != "w.wallhaven.cc" or wallpaper_id(image_url) != identifier:
+        raise ValueError("Wallhaven returned an unexpected image URL.")
+
+    destination = folder / Path(image.path).name
+    if destination.exists():
+        return destination, False
+
+    folder.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=folder) as staging:
+        partial = Path(staging) / destination.name
+        with fetch(image_url) as response, partial.open("wb") as output:
+            if response.headers.get_content_type() not in {"image/jpeg", "image/png"}:
+                raise ValueError("Wallhaven returned an unexpected file type.")
+            shutil.copyfileobj(response, output)
+            length = response.headers.get("Content-Length")
+            if not output.tell() or (length is not None and output.tell() != int(length)):
+                raise ValueError("Wallhaven returned an incomplete image.")
+        try:
+            destination.hardlink_to(partial)
+        except FileExistsError:
+            if destination.is_file():
+                return destination, False
+            raise
+    return destination, True
+
+
+def search(query, page):
+    params = urlencode({
+        "q": query, "purity": "100", "sorting": "relevance", "page": page,
+        "atleast": f"{MIN_PREVIEW_WIDTH}x{MIN_PREVIEW_HEIGHT}",
+    })
+    with fetch(f"https://wallhaven.cc/api/v1/search?{params}") as response:
+        payload = json.load(response)
+    results = []
+    for result in payload["data"]:
+        if result.get("purity") != "sfw" or not re.fullmatch(r"[a-z0-9]{6}", result.get("id", "")):
+            continue
+        size = resolution(result)
+        if size and meets_minimum(*map(int, size.split("x"))):
+            results.append(result)
+    return results, max(1, int(payload["meta"]["last_page"]))
+
+
+def wallpaper_name(result):
+    return f"wallhaven-{result['id']}"
+
+
+def resolution(result):
+    value = result.get("resolution", "")
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}x[0-9]{1,5}", value) else ""
+
+
+def meets_minimum(width, height):
+    return width >= MIN_PREVIEW_WIDTH and height >= MIN_PREVIEW_HEIGHT
+
+
+def preview_image(result, image_module, width, height):
+    identifier = result["id"]
+    original = result.get("path", "")
+    thumbnails = result.get("thumbs") or {}
+    sources = (
+        (original, rf"https://w[.]wallhaven[.]cc/(?:full/)?{identifier[:2]}/wallhaven-{identifier}[.](jpg|png)"),
+        (thumbnails.get("large", ""), rf"https://th[.]wallhaven[.]cc/lg/{identifier[:2]}/{identifier}[.](jpg|png|webp)"),
+    )
+    limit = 24 * 1024 * 1024
+    for link, expected in sources:
+        if not isinstance(link, str) or not re.fullmatch(expected, link):
+            continue
+        if link == original and (result.get("file_size") or 0) > limit:
+            continue
+        try:
+            with fetch(link, timeout=5) as response:
+                data = response.read(limit + 1)
+            if len(data) > limit:
+                continue
+            with image_module.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as source:
+                if not meets_minimum(*source.size) or source.width * source.height > 40_000_000:
+                    continue
+                # Ask JPEG decoders to reduce large originals during decoding.
+                source.draft("RGB", (width, height))
+                scale = min(width / source.width, height / source.height)
+                size = (max(1, round(source.width * scale)), max(1, round(source.height * scale)))
+                return source.convert("RGB").resize(size, image_module.Resampling.LANCZOS)
+        except (OSError, ValueError, image_module.DecompressionBombError):
+            continue
+    return None
+
+
+def encode_preview(result, image_module, protocol, width, height):
+    image = preview_image(result, image_module, width, height)
+    if image is None:
+        return None
+    output = io.BytesIO()
+    image.save(output, format="PNG", compress_level=1)
+    data = output.getvalue()
+    if protocol == "sixel":
+        try:
+            data = subprocess.run(
+                ["magick", "-limit", "thread", "2", "png:-", "-colors", "256", "sixel:-"],
+                input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=5,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return data, image.width, image.height
+
+
+class PreviewLoader:
+    def __init__(self, image_module, protocol):
+        self.image_module = image_module
+        self.protocol = protocol
+        self.workers = 6
+        self.pool = ThreadPoolExecutor(max_workers=self.workers)
+        self.pending = {}
+        self.cached = OrderedDict()
+
+    def preload(self, results, focus, width, height):
+        for key, future in list(self.pending.items()):
+            if future.done():
+                self.cached[key] = future.result()
+                del self.pending[key]
+        while len(self.cached) > 48:
+            self.cached.popitem(last=False)
+
+        # Keep the focused result first, then preload the rest of this page.
+        for result in results[focus:] + results[:focus]:
+            if len(self.pending) >= self.workers:
+                break
+            key = (result["id"], width, height)
+            if key not in self.cached and key not in self.pending:
+                self.pending[key] = self.pool.submit(
+                    encode_preview, result, self.image_module, self.protocol, width, height,
+                )
+
+        key = (results[focus]["id"], width, height)
+        if key in self.cached:
+            self.cached.move_to_end(key)
+            return self.cached[key], "Preview unavailable." if self.cached[key] is None else ""
+        return None, "Preloading previews..."
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def graphics_protocol():
+    term = os.environ.get("TERM", "")
+    if term.startswith("foot") and shutil.which("magick"):
+        return "sixel"
+    if term in {"xterm-kitty", "xterm-ghostty", "wezterm"} or os.environ.get("TERM_PROGRAM") == "WezTerm":
+        return "kitty"
+    return None
+
+
+def cell_size(rows, columns):
+    try:
+        _, _, pixel_width, pixel_height = struct.unpack(
+            "HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, bytes(8)),
+        )
+    except OSError:
+        pixel_width = pixel_height = 0
+    cell_width = max(1, pixel_width // columns) if pixel_width else 8
+    cell_height = max(1, pixel_height // rows) if pixel_height else 18
+    return cell_width, cell_height
+
+
+def clear_preview(protocol):
+    if protocol == "kitty":
+        sys.stdout.buffer.write(f"\x1b_Ga=d,d=I,i={os.getpid()},q=2\x1b\\".encode())
+        sys.stdout.buffer.flush()
+
+
+def display_preview(protocol, data, row, column):
+    output = sys.stdout.buffer
+    # Save and restore the cursor around the graphics written outside curses.
+    output.write(f"\x1b7\x1b[{row + 1};{column + 1}H".encode())
+    if protocol == "sixel":
+        output.write(data)
+    else:
+        encoded = base64.b64encode(data)
+        for offset in range(0, len(encoded), 4096):
+            chunk = encoded[offset:offset + 4096]
+            more = int(offset + len(chunk) < len(encoded))
+            options = f"a=T,f=100,C=1,i={os.getpid()},q=2," if offset == 0 else ""
+            output.write(f"\x1b_G{options}m={more};".encode() + chunk + b"\x1b\\")
+    output.write(b"\x1b8")
+    output.flush()
+
+
+def draw_browser(screen, results, focus, heading, marked, multiple, preview, message, protocol, pane, cell, notice):
+    rows, columns = screen.getmaxyx()
+    screen.clear()
+
+    def text(row, column, value, width, style=0):
+        if width > 0 and 0 <= row < rows and 0 <= column < columns - 1:
+            screen.addnstr(row, column, value, min(width, columns - column - 1), style)
+
+    text(0, 1, heading, columns - 2, curses.A_BOLD)
+    if notice:
+        text(1, 1, notice, columns - 2)
+    text(2, 1, "Wallpapers", pane - 2, curses.A_BOLD)
+    visible = max(1, rows - 6)
+    start = max(0, focus - visible + 1)
+    for row, result in enumerate(results[start:start + visible], start=3):
+        active = row - 3 + start == focus
+        check = ("[x] " if result["id"] in marked else "[ ] ") if multiple else ""
+        entry = f"{check}{wallpaper_name(result)}  {resolution(result)}".rstrip()
+        text(row, 1, entry.ljust(pane - 2), pane - 2, curses.A_REVERSE if active else 0)
+
+    if pane < columns - 2:
+        for row in range(2, max(2, rows - 2)):
+            text(row, pane, "|", 1, curses.A_DIM)
+        text(2, pane + 2, "Preview", columns - pane - 3, curses.A_BOLD)
+        if message:
+            text(4, pane + 2, message, columns - pane - 3)
+    elif message:
+        text(rows - 3, 1, message, columns - 2)
+    if not results:
+        text(3, 1, "No 720p+ results found.", pane - 2)
+
+    action = f"Space mark ({len(marked)})  Enter download" if multiple else "Enter download"
+    text(rows - 2, 1, f"/ search  Up/Down browse  {action}  q quit", columns - 2)
+    clear_preview(protocol)
+    screen.refresh()
+    if preview:
+        data, width, height = preview
+        cell_width, cell_height = cell
+        available_width = columns - pane - 3
+        available_height = rows - 6
+        column = pane + 2 + max(0, (available_width - (width + cell_width - 1) // cell_width) // 2)
+        row = 3 + max(0, (available_height - (height + cell_height - 1) // cell_height) // 2)
+        display_preview(protocol, data, row, column)
+
+
+def prompt_search(screen):
+    query = ""
+    prompt = "New search > "
+    screen.timeout(-1)
+    try:
+        while True:
+            rows, columns = screen.getmaxyx()
+            screen.move(max(0, rows - 2), 0)
+            screen.clrtoeol()
+            if columns > 1:
+                suffix_width = max(0, columns - len(prompt) - 2)
+                tail = query[-suffix_width:] if suffix_width else ""
+                screen.addnstr(prompt + tail, columns - 1, curses.A_REVERSE)
+            screen.refresh()
+            key = screen.get_wch()
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                return query.strip()
+            if key == "\x1b":
+                return ""
+            if key in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                query = query[:-1]
+            elif isinstance(key, str) and key.isprintable():
+                query += key
+    finally:
+        screen.timeout(70)
+
+
+def browse(screen, query, multiple, protocol, image_module):
+    screen.timeout(70)
+    curses.set_escdelay(120)
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+
+    pages = lru_cache(maxsize=6)(search)
+    marked = {}
+    loader = PreviewLoader(image_module, protocol) if protocol else None
+    drawn = None
+    notice = ""
+    page, focus = 1, 0
+    try:
+        screen.addnstr(0, 0, "Searching Wallhaven...", max(0, screen.getmaxyx()[1] - 1))
+        screen.refresh()
+        while True:
+            results, last_page = pages(query, page)
+            focus = max(0, len(results) - 1 if focus is None else min(focus, len(results) - 1))
+            focused = results[focus] if results else None
+            rows, columns = screen.getmaxyx()
+            pane = min(34, max(23, columns // 3)) if columns >= 58 else columns - 1
+            cell = cell_size(rows, columns)
+            width, height = min(1600, (columns - pane - 3) * cell[0]), min(1000, (rows - 6) * cell[1])
+            preview = None
+            message = ""
+            if focused and loader and width > 0 and height > 0:
+                preview, message = loader.preload(results, focus, width, height)
+            elif focused and not protocol:
+                message = "Image previews need Foot or Kitty."
+            elif focused:
+                message = "Enlarge the terminal to see the preview."
+            state = (query, page, focus, rows, columns, width, height, len(marked), message, notice)
+            if state != drawn:
+                query_label = "".join(char for char in query if char.isprintable())
+                heading = f"Page {page}/{last_page}  |  Wallhaven  |  {query_label}"
+                draw_browser(screen, results, focus, heading, marked, multiple, preview, message, protocol, pane, cell, notice)
+                drawn = state
+
+            key = screen.getch()
+            if key == ord("/"):
+                new_query = prompt_search(screen)
+                drawn = None
+                notice = ""
+                if new_query:
+                    try:
+                        pages(new_query, 1)
+                    except HTTPError as error:
+                        notice = HTTP_MESSAGES.get(error.code, f"Wallhaven returned HTTP {error.code}.")
+                    except REQUEST_ERRORS:
+                        notice = "Search failed. Check your connection and try again."
+                    else:
+                        query, page, focus = new_query, 1, 0
+                continue
+            if key in (ord("q"), ord("Q"), 27):
+                return []
+            if key in (10, 13, curses.KEY_ENTER):
+                if marked:
+                    return [f"https://wallhaven.cc/w/{identifier}" for identifier in marked]
+                if focused:
+                    return [f"https://wallhaven.cc/w/{focused['id']}"]
+            if key == ord(" ") and multiple and focused:
+                identifier = focused["id"]
+                if identifier in marked:
+                    del marked[identifier]
+                else:
+                    marked[identifier] = None
+            if key == curses.KEY_DOWN and focus + 1 < len(results):
+                focus += 1
+            elif key == curses.KEY_UP and focus > 0:
+                focus -= 1
+            elif page < last_page and key in (curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_NPAGE, ord("n")):
+                page, focus = page + 1, 0
+            elif page > 1 and key in (curses.KEY_UP, curses.KEY_LEFT, curses.KEY_PPAGE, ord("p")):
+                page, focus = page - 1, None if key == curses.KEY_UP else 0
+    finally:
+        clear_preview(protocol)
+        if loader:
+            loader.close()
+
+
+def select_results(query, multiple):
+    if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") not in {None, "dumb"}:
+        protocol = graphics_protocol()
+        image_module = None
+        if protocol:
+            try:
+                from PIL import Image as image_module
+            except ImportError:
+                protocol = None
+        return curses.wrapper(browse, query, multiple, protocol, image_module)
+    return select_by_number(query, multiple)
+
+
+def select_by_number(query, multiple):
+    page = 1
+    while True:
+        results, last_page = search(query, page)
+        print(f"Wallhaven search | Page {page}/{last_page}", flush=True)
+        if results:
+            for index, result in enumerate(results, start=1):
+                print(f"{index:>2}. {wallpaper_name(result)}  {resolution(result)}  https://wallhaven.cc/w/{result['id']}")
+        else:
+            print("No SFW wallpapers of at least 1280x720 on this page.")
+
+        prompt = "Wallpaper numbers (e.g. 1,3,5)" if multiple else "Wallpaper number"
+        options = ["/ search", "q quit"]
+        if page < last_page:
+            options.insert(0, "n next")
+        if page > 1:
+            options.insert(0, "p previous")
+        while True:
+            try:
+                answer = input(f"{prompt} ({', '.join(options)}): ").strip().lower()
+            except EOFError:
+                return []
+            if answer in {"", "q"}:
+                return []
+            if answer == "/":
+                try:
+                    new_query = input("New search > ").strip()
+                except EOFError:
+                    return []
+                if new_query:
+                    query, page = new_query, 1
+                    break
+                continue
+            if answer == "n" and page < last_page:
+                page += 1
+                break
+            if answer == "p" and page > 1:
+                page -= 1
+                break
+            choices = [item.strip() for item in answer.split(",")] if multiple else [answer]
+            if all(re.fullmatch(r"[0-9]{1,2}", item) and 1 <= int(item) <= len(results) for item in choices):
+                return [
+                    f"https://wallhaven.cc/w/{results[index - 1]['id']}"
+                    for index in dict.fromkeys(map(int, choices))
+                ]
+            print("Enter a displayed number, or use one of the listed commands.")
+
+
+def download_links(links, folder, multiple):
+    failed = False
+    for index, link in enumerate(links, start=1):
+        try:
+            destination, saved = download(wallpaper_id(link), folder)
+        except HTTPError as error:
+            message = HTTP_MESSAGES.get(error.code, f"Wallhaven returned HTTP {error.code}.")
+        except REQUEST_ERRORS as error:
+            message = f"Download failed: {error}"
+        else:
+            print(f"{'Saved' if saved else 'Already exists'}: {destination}")
+            continue
+
+        prefix = f"Link {index}: " if multiple else ""
+        print(prefix + message, file=sys.stderr)
+        failed = True
+    return int(failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("link", nargs="?", help="Wallhaven wallpaper URL")
+    parser.add_argument("-s", "--search", metavar="QUERY", help="search Wallhaven and choose a wallpaper")
+    parser.add_argument(
+        "-m", "--multiple", nargs="?", const=True, metavar="URLS",
+        help="choose multiple search results, or download a comma-separated list of URLs",
+    )
+    parser.add_argument(
+        "-d", "--directory", type=Path, default=DEFAULT_FOLDER,
+        help="destination folder (default: ~/Pictures/Wallpapers)",
+    )
+    args = parser.parse_args()
+    try:
+        if args.search is not None:
+            query = args.search.strip()
+            if not query or args.link is not None or isinstance(args.multiple, str):
+                parser.error("Use -s QUERY for search, optionally with -m for multiple selections.")
+            links = select_results(query, args.multiple is True)
+        elif isinstance(args.multiple, str) and args.link is None:
+            links = [link.strip() for link in args.multiple.split(",")]
+            if not all(links):
+                parser.error("Each entry in the comma-separated list must contain a URL.")
+        elif args.link and args.multiple is None:
+            links = [args.link]
+        else:
+            parser.error("Provide a wallpaper URL, -m URLS, or -s QUERY.")
+        return download_links(links, args.directory.expanduser(), args.multiple is not None)
+    except HTTPError as error:
+        parser.exit(1, f"Search failed: {HTTP_MESSAGES.get(error.code, f'Wallhaven returned HTTP {error.code}.')}\n")
+    except REQUEST_ERRORS as error:
+        parser.exit(1, f"havend: {error}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "\nDownload cancelled.\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
